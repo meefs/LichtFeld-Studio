@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Removing a mesh leaves the splat viewport renderable."""
+"""Removing a mesh or splat leaves the other visible in the viewport."""
 
 import pytest
 
@@ -47,3 +47,65 @@ assert added >= 0""")
     after_core = after.crop((80, 160, after.width - 35, after.height - 50))
     assert max(before_core.getextrema()[channel][1] for channel in range(3)) > 50
     assert max(after_core.getextrema()[channel][1] for channel in range(3)) > 50
+
+
+@pytest.mark.parametrize("module_api", [False, True], ids=["scene", "module"])
+def test_removing_last_splat_after_capture_keeps_mesh_visible(tmp_path, module_api):
+    from test_mesh_split_depth_runtime import MESH, _front_splats, _green, _red
+
+    model = tmp_path / "front.ply"
+    _front_splats(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, MESH)
+        _editor(endpoint, f"""import threading
+lf.set_camera((0., 0., 6.), (0., 0., 0.))
+s = lf.get_render_settings()
+s.raster_backend = "3dgs"
+s.show_grid = False
+scene = lf.get_scene()
+module_api = {module_api}
+remove = lf.remove_node if module_api else scene.remove_node
+front = scene.get_node("front")
+original = front.uuid
+front.locked = True
+
+# Hold a viewer callback open while the editor requests removal. Even a
+# rejected removal must wait for the viewer to finish using the scene.
+busy = threading.Event()
+returned = threading.Event()
+overlap = []
+def use_scene():
+    busy.set()
+    overlap.append(returned.wait(0.25))
+
+lf.ui.schedule_on_ui_thread(use_scene)
+assert busy.wait(5)
+try:
+    remove("front")
+except RuntimeError as error:
+    assert not module_api and "locked" in str(error), error
+else:
+    assert module_api, "Scene.remove_node did not report the locked splat"
+finally:
+    returned.set()
+assert overlap == [False], "Removal ran concurrently with the viewer"
+assert scene.get_node("front").uuid == original
+front.locked = False""")
+
+        def center(name):
+            image = viewport_image(endpoint, tmp_path, name, require_green=False)
+            return image.getpixel((image.width // 2, image.height // 2))
+
+        assert _red(center("occluded"))
+        # An export can leave a viewport redraw pending when the script resumes.
+        path = tmp_path / "mixed.png"
+        _editor(endpoint, f"""lf.export_viewport_image({str(path)!r}, width=600, height=720)
+remove("front")
+assert [n.name for n in scene.get_nodes()] == ["QA_occlusion_mesh"]""")
+        assert _green(center("uncovered"))
+        _editor(endpoint, """assert lf.undo.undo()
+assert scene.get_node("front").uuid == original""")
+        assert _red(center("restored"))

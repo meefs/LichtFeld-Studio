@@ -41,13 +41,13 @@ namespace lfs::python {
 
     namespace {
         template <typename F>
-        auto point_cloud_access(core::Scene* scene, F&& access) -> std::invoke_result_t<F> {
+        auto scene_access(core::Scene* scene, const char* operation, F&& access) -> std::invoke_result_t<F> {
             using T = std::invoke_result_t<F>;
             auto* viewer = scene ? get_visualizer() : nullptr;
             if (!viewer || viewer->isOnViewerThread())
                 return access();
             const core::TaskContext context{
-                .name = "python.point_cloud.access",
+                .name = operation,
                 .domain = lfs::ErrorDomain::Python,
                 .operation_id = lfs::OperationId::generate(),
                 .site = LFS_SOURCE_SITE_CURRENT(),
@@ -71,6 +71,11 @@ namespace lfs::python {
                     }
                 },
                 cancelled));
+        }
+
+        template <typename F>
+        auto point_cloud_access(core::Scene* scene, F&& access) {
+            return scene_access(scene, "python.point_cloud.access", std::forward<F>(access));
         }
 
         void register_scene_node_properties() {
@@ -961,7 +966,12 @@ namespace lfs::python {
 
     void PyScene::remove_node(const std::string& name, bool keep_children) {
         if (auto* const scene_manager = get_scene_manager()) {
-            if (auto result = scene_manager->removePLYWithResult(name, keep_children); !result) {
+            // Removal can retire buffers referenced by a frame being recorded.
+            // Keep lookup, history and resource release together on the viewer.
+            const auto result = scene_access(scene_, "python.scene.remove_node", [scene_manager, name, keep_children] {
+                return scene_manager->removePLYWithResult(name, keep_children);
+            });
+            if (!result) {
                 throw std::runtime_error(result.error());
             }
             return;
